@@ -1,0 +1,8 @@
+# 敏感密钥（绝对不能上传）
+.env
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.pyc
+.venv/
+venv/
