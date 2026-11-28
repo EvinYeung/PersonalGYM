@@ -82,6 +82,43 @@ def get_exercise_by_name(name: str):
             return ex
     return None
 
+def find_alternative_exercises(
+        exercise_name: str,
+        available_equipment: list[str] | None = None,
+        limit: int=5,
+) -> list[dict]:
+    # 检查原动作, 查询失败也返回列表
+    original = get_exercise_by_name(exercise_name)
+    if original is None:
+        return []
+
+    # 提取目标肌群
+    main_muscle = original["primaryMuscles"][0]
+    alternatives = []
+
+    for ex in EXERCISES_DB:
+        # 跳过非力量动作，跳过高难动作
+        if ex["category"] != "strength" or ex["level"] == "expert":
+            continue
+        # 跳过自身
+        if ex["name"] == original["name"]:
+            continue
+        # 跳过目标肌群不匹配
+        if main_muscle not in ex["primaryMuscles"]:
+            continue
+        # 跳过器械不匹配
+        if available_equipment and ex["equipment"] not in available_equipment:
+            continue
+
+        alternatives.append({
+            "name": ex["name"],
+            "equipment": ex["equipment"],
+            "muscle": ex["primaryMuscles"],
+            "level": ex["level"],
+            "mechanic": ex["mechanic"],
+        })
+    return alternatives[:limit]
+
 if __name__ == "__main__":
     res = search_exercises(available_equipment=["dumbbell"], target_muscles=["back"])
     print("哑铃练背数量:", len(res))

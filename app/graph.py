@@ -4,6 +4,8 @@ from typing import List, Optional, TypedDict
 from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, END
 
+from app.mcp_client import call_mcp_tool_sync
+
 # TODO 1: 补全跨文件导入
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from app.schemas import UserProfile, WeeklyPlan, DailyWorkoutPlan
@@ -53,10 +55,13 @@ def daily_plan_node(state: FitnessState):
         if daily_split.is_rest_day:
             continue
 
-        # 调用 search_exercises 工具，获取可用器械和目标肌群的动作候选列表
-        candidates = search_exercises(
-            available_equipment=daily_split.preferred_equipment,
-            target_muscles=daily_split.target_muscles
+        # 使用mcp调用 search_exercises 工具，获取可用器械和目标肌群的动作候选列表
+        candidates = call_mcp_tool_sync(
+            "tool_search_exercises",
+            {
+            "available_equipment":daily_split.preferred_equipment,
+            "target_muscles":daily_split.target_muscles
+            }
         )
 
         print(f"第 {daily_split.day} 天 | 目标: {daily_split.target_muscles} | 筛出候选动作: {len(candidates)} 个")
