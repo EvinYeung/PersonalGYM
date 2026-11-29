@@ -5,6 +5,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, END
 
 from app.mcp_client import call_mcp_tool_sync
+from app.reviewer import check_daily_plans
 
 # TODO 1: 补全跨文件导入
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
@@ -26,6 +27,9 @@ class FitnessState(TypedDict):
     user: UserProfile
     weekly_plan: Optional[WeeklyPlan]
     daily_plans: List[DailyWorkoutPlan]
+    # review
+    review_issues : list[str]
+    retry_count: int
 
 
 # 把你之前带 used_exercises 短期记忆的 weekly_plan_node 和 daily_plan_node 复制到这里
@@ -47,6 +51,12 @@ def weekly_plan_node(state: FitnessState):
 def daily_plan_node(state: FitnessState):
     weekly_plan = state["weekly_plan"]
     daily_llm = llm.with_structured_output(DailyWorkoutPlan, method="json_mode")
+
+    # 提取上一轮的问题
+    review_issues = state.get("review_issues", [])
+    feedback_block = ""
+    if review_issues:
+        feedback_block = "\n【上一次生成的计划未通过质检，本次必须修正以下问题】：\n" + "\n".join(review_issues)
     daily_plans = []
 
     # 使用过的动作
@@ -64,6 +74,9 @@ def daily_plan_node(state: FitnessState):
             }
         )
 
+        # 过滤已使用过的动作
+        candidates = [c for c in candidates if c["name"].lower() not in used_exercises]
+
         print(f"第 {daily_split.day} 天 | 目标: {daily_split.target_muscles} | 筛出候选动作: {len(candidates)} 个")
 
         daily_prompt = f"""
@@ -72,10 +85,12 @@ def daily_plan_node(state: FitnessState):
         - 当天训练重点：{daily_split.note}
         - 当天偏好器械：{daily_split.preferred_equipment}
         - 之前安排过的训练动作： {used_exercises}
+        {feedback_block}
         - 候选动作库（只能从以下动作中挑选）：
         {json.dumps(candidates, ensure_ascii=False)}
 
         请为选中的动作安排合理的组数、次数和组间休息时间。
+        严格限制：单日动作数量不超过 8 个，单日总组数不超过 26 组
         """
         daily_prompt += "\n请只输出符合以下结构的 JSON：\n"
         daily_prompt += json.dumps(DailyWorkoutPlan.model_json_schema(), ensure_ascii=False)
@@ -83,18 +98,56 @@ def daily_plan_node(state: FitnessState):
         daily_plans.append(daily_plan)
 
         for ex in daily_plan.exercises:
-            used_exercises.append(ex)
+            used_exercises.append(ex.name.lower())
 
     return {"daily_plans": daily_plans}
+
+# 质检节点
+def review_node(state: FitnessState):
+    issues = check_daily_plans(state["daily_plans"])
+    retry_count = state.get("retry_count", 0)
+
+    if issues:
+        print(f"\n[质检未通过] 发现 {len(issues)} 个问题：")
+        for msg in issues:
+            print(" -", msg)
+        return {"review_issues": issues, "retry_count": retry_count + 1}
+
+    print("\n[质检通过] 计划零缺陷，准备输出！")
+    return {"review_issues": [], "retry_count": retry_count}
+
+# 判断函数
+def should_retry(state: FitnessState) -> str:
+    issues = state.get("review_issues",[])
+    retry_count = state.get("retry_count", 0)
+
+    if issues and retry_count <= 2:
+        print(f"🔄 正在打回重写（第 {retry_count} 次重试）...\n")
+        return "retry"
+    if issues and retry_count > 2:
+        print("⚠️ 已达到最大重试次数（2 次），兜底放行当前计划。")
+    return "pass"
+
+    
 
 # 组装并编译状态图
 workflow = StateGraph(FitnessState)
 workflow.add_node("weekly", weekly_plan_node)
 workflow.add_node("daily", daily_plan_node)
+workflow.add_node("review", review_node)
 
 workflow.set_entry_point("weekly")
 workflow.add_edge("weekly", "daily")
-workflow.add_edge("daily", END)
+workflow.add_edge("daily", "review")
+
+workflow.add_conditional_edges(
+    "review",
+    should_retry,
+    {
+        "retry": "daily",
+        "pass": END
+    }
+)
 
 fitness_graph = workflow.compile()
 
