@@ -14,6 +14,8 @@ from app.mcp_client import call_mcp_tool_sync
 
 from app.memory_store import init_db, add_memory, get_memories
 
+from app.rag import hybrid_search
+
 CURRENT_USER_ID = "user_001"
 init_db()
 
@@ -53,7 +55,17 @@ def save_user_memory(memory_type: str, content: str) -> str:
     add_memory(CURRENT_USER_ID, memory_type, content)
     return f"已保存长期记忆：[{memory_type}] {content}"
 
-TOOLS = [find_alternatives, get_exercise_detail, save_user_memory]
+@tool
+def search_exercises_by_meaning(
+    query: str,
+    available_equipment: list[str] | None = None,
+    top_k: int = 5
+)-> str:
+    """当用户用自然语言描述模糊需求找动作时（例如“坐着练的护腰练腿动作”“适合新手的居家练背”），用语义混合检索查找最匹配的动作。"""
+    res = hybrid_search(query, available_equipment, top_k)
+    return json.dumps(res, ensure_ascii=False)
+
+TOOLS = [find_alternatives, get_exercise_detail, save_user_memory, search_exercises_by_meaning]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 
 llm = ChatOpenAI(
@@ -188,7 +200,9 @@ def build_system_promt(user_id: str) -> str:
             - Leg Extensions [3x12]
             {memory_text}
             请根据用户需求，主动调用工具查找平替动作、查动作详情；
-            如果用户提到伤病、身体不适或讨厌某个动作，请主动调用 save_user_memory 记下来。"""
+            如果用户用自然语言描述模糊需求找新动作，请主动调用 search_exercises_by_meaning 检索；
+            如果用户提到伤病、身体不适或讨厌某个动作，请主动调用 save_user_memory 记下来。
+            """
 
 if __name__ == "__main__":
     # 测试对话隔离，房间1
@@ -197,7 +211,7 @@ if __name__ == "__main__":
         "messages": [
             SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
             HumanMessage(content=
-        "我左膝盖有旧伤，以后千万别给我排 Leg Extensions，帮我记住。"),
+        "我今天不想站着练了，帮我找几个坐着练、对腰部友好、适合新手的练腿器械（machine）动作，结合我的长期记忆挑一个最稳的告诉我怎么练。"),
         ]   
         },
         config= config1
@@ -205,17 +219,17 @@ if __name__ == "__main__":
     print("\n=== 房间1回复 ===")
     print("第 1 轮结束后，当前保留的消息条数：", len(result1["messages"]))
 
-    # 房间2
-    config2 = {"configurable": {"thread_id": "room_2"}}
-    result2 = chat_agent.invoke(
-        {
-            "messages":[
-                SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
-                HumanMessage(content="不用再查工具了，直接用一句话告诉我：刚才你建议我换掉哪两个动作，分别换成了什么？")
-            ]
-        },
-        config=config1
-    )
-    print("\n=== 房间1回复 ===")
-    print(result2["messages"][-1].content)
-    print("第 2 轮结束后，当前保留的消息条数：", len(result2["messages"]))
+    # # 房间2
+    # config2 = {"configurable": {"thread_id": "room_2"}}
+    # result2 = chat_agent.invoke(
+    #     {
+    #         "messages":[
+    #             SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
+    #             HumanMessage(content="不用再查工具了，直接用一句话告诉我：刚才你建议我换掉哪两个动作，分别换成了什么？")
+    #         ]
+    #     },
+    #     config=config1
+    # )
+    # print("\n=== 房间1回复 ===")
+    # print(result2["messages"][-1].content)
+    # print("第 2 轮结束后，当前保留的消息条数：", len(result2["messages"]))

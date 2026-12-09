@@ -124,5 +124,5 @@ if __name__ == "__main__":
     print("哑铃练背数量:", len(res))
     print("第 1 个候选:", res[0])
 
-    detail = get_exercises_by_name("Pullups")
+    detail = get_exercise_by_name("Pullups")
     print("详情校验:", detail["name"], "| 图片:", detail["images"])
