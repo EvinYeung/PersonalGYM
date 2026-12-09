@@ -1,14 +1,21 @@
 import json 
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage, AIMessage, RemoveMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 
+from langgraph.checkpoint.memory import MemorySaver
+
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from app.mcp_client import call_mcp_tool_sync
+
+from app.memory_store import init_db, add_memory, get_memories
+
+CURRENT_USER_ID = "user_001"
+init_db()
 
 @tool
 def find_alternatives(
@@ -38,7 +45,15 @@ def get_exercise_detail(exercise_name: str) -> str:
     )
     return json.dumps(res, ensure_ascii=False)
 
-TOOLS = [find_alternatives, get_exercise_detail]
+@tool
+def save_user_memory(memory_type: str, content: str) -> str:
+    """当用户提到长期伤病、身体不适、讨厌或拉黑某个动作、器械偏好时，保存为长期记忆。
+    memory_type 只能填以下三个之一：'injury'（伤病/不适）、'dislike'（拉黑动作）、'preference'（偏好）。
+    """
+    add_memory(CURRENT_USER_ID, memory_type, content)
+    return f"已保存长期记忆：[{memory_type}] {content}"
+
+TOOLS = [find_alternatives, get_exercise_detail, save_user_memory]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 
 llm = ChatOpenAI(
@@ -52,9 +67,21 @@ llm_with_tools = llm.bind_tools(TOOLS)
 
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+    summary: str
 
 def agent_node(state: ChatState):
-    response = llm_with_tools.invoke(state["messages"])
+    # 检查有无摘要
+    summary = state.get("summary","")
+    send_message = []
+
+    for m in state["messages"]:
+        if isinstance(m, SystemMessage) and summary:
+            merged_text = m.content + "[之前对话摘要]: \n" + summary
+            send_message.append(SystemMessage(content=merged_text))
+        else:
+            send_message.append(m)
+
+    response = llm_with_tools.invoke(send_message)
     return {"messages": [response]}
 
 def tool_node(state:ChatState):
@@ -68,18 +95,66 @@ def tool_node(state:ChatState):
         tool_message.append(
             ToolMessage(content=str(output), tool_call_id=tc["id"])
         )
+    #兜底调用 .get()函数有就取，没有也不报错
+    for bad_tc in last_msg.invalid_tool_calls:
+        print(f"工具格式有误，退回重写:{bad_tc.get('name')}")
+        tool_message.append(
+            ToolMessage(
+                content=f"工具参数格式有误，请修正后重试：{bad_tc.get('error')}",
+                tool_call_id=bad_tc["id"],
+            )
+        )
     return {"messages": tool_message}
 
+def summarize_node(state: ChatState):
+    old_summary = state.get("summary", "")
+    history_text = ""
+    delete_messages = []
+
+    # 保留系统提示词
+    for m in state["messages"]:
+        if isinstance(m, SystemMessage):
+            continue
+
+        # 删除用户，大模型的对话，工具json
+        # RemoveMessage(id=m.id)
+        delete_messages.append(RemoveMessage(id=m.id))
+
+        #摘要只写用户，大模型对话，不写工具的
+        if isinstance(m, HumanMessage):
+            history_text += f"用户: {m.content}\n"
+        elif isinstance(m, AIMessage) and m.content:
+            history_text += f"教练: {m.content}\n"
+
+    prompt = f"""请把下面的健身教练对话浓缩成简短的中文摘要（150字以内），重点保留用户的身体状态、讨论过的动作和调整结论。
+                已有摘要：{old_summary}
+                新增对话：
+                {history_text}"""
+
+    #调用不带tool的llm压缩
+    summary_response = llm.invoke(prompt)
+    new_summary = summary_response.content
+
+    print(f"已压缩:{len(delete_messages)}条信息")
+    print(f"最新摘要: {new_summary}")
+
+    return {
+        "summary": new_summary,
+        "messages": delete_messages
+    }
 def should_continue(state: ChatState) -> str:
     last_msg = state["messages"][-1]
-    if last_msg.tool_calls:
+    if last_msg.tool_calls or last_msg.invalid_tool_calls:
         return "tools"
+    if len(state["messages"]) > 6:
+        return "summarize"
     return "end"
 
 workflow = StateGraph(ChatState)
 
 workflow.add_node("agent", agent_node)
 workflow.add_node("tools", tool_node)
+workflow.add_node("summarize", summarize_node)
 
 workflow.set_entry_point("agent")
 workflow.add_conditional_edges(
@@ -87,27 +162,60 @@ workflow.add_conditional_edges(
     should_continue,
     {
         "tools": "tools",
+        "summarize": "summarize",
         "end": END
     }
 )
 
 workflow.add_edge("tools", "agent")
+workflow.add_edge("summarize", END)
 
-chat_agent = workflow.compile()
+# 短期记忆
+memory = MemorySaver()
+chat_agent = workflow.compile(checkpointer=memory)
+
+def build_system_promt(user_id: str) -> str:
+    memories = get_memories(user_id)
+    memory_text = ""
+    if memories:
+        memory_text = "该用户的长期记忆（必须严格遵守）\n"
+        for m in memories:
+            memory_text += f"[{m['type']},{m['content']}]\n"
+
+    return f"""你是一名专业健身教练。用户当前的第 3 天腿部计划包含：
+            - Barbell Full Squat [4x8]
+            - Stiff-Legged Barbell Deadlift [4x8]
+            - Leg Extensions [3x12]
+            {memory_text}
+            请根据用户需求，主动调用工具查找平替动作、查动作详情；
+            如果用户提到伤病、身体不适或讨厌某个动作，请主动调用 save_user_memory 记下来。"""
 
 if __name__ == "__main__":
-    system_prompt = """你是一名专业健身教练。用户当前的第 3 天腿部计划包含：
-    - Barbell Full Squat [4x8]
-    - Stiff-Legged Barbell Deadlift [4x8]
-    - Leg Extensions [3x12]
-    请根据用户需求，主动调用工具查找平替动作或动作详情，并用中文给出清晰建议。"""
-
-    result = chat_agent.invoke({
+    # 测试对话隔离，房间1
+    config1 = {"configurable": {"thread_id": "room_1"}}
+    result1 = chat_agent.invoke({
         "messages": [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content="我今天腰有点累，帮我把第 3 天的 Barbell Full Squat 换成一个腿部器械（machine）平替动作，并选一个最稳的告诉我具体怎么练。"),
-        ]
-    })
+            SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
+            HumanMessage(content=
+        "我左膝盖有旧伤，以后千万别给我排 Leg Extensions，帮我记住。"),
+        ]   
+        },
+        config= config1
+        )
+    print("\n=== 房间1回复 ===")
+    print("第 1 轮结束后，当前保留的消息条数：", len(result1["messages"]))
 
-    print("\n=== 教练最终回复 ===")
-    print(result["messages"][-1].content)
+    # 房间2
+    config2 = {"configurable": {"thread_id": "room_2"}}
+    result2 = chat_agent.invoke(
+        {
+            "messages":[
+                SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
+                HumanMessage(content="不用再查工具了，直接用一句话告诉我：刚才你建议我换掉哪两个动作，分别换成了什么？")
+            ]
+        },
+        config=config1
+    )
+    print("\n=== 房间1回复 ===")
+    print(result2["messages"][-1].content)
+    print("第 2 轮结束后，当前保留的消息条数：", len(result2["messages"]))
