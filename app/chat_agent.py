@@ -80,6 +80,7 @@ llm_with_tools = llm.bind_tools(TOOLS)
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     summary: str
+    last_reply: str
 
 def agent_node(state: ChatState):
     # 检查有无摘要
@@ -94,7 +95,7 @@ def agent_node(state: ChatState):
             send_message.append(m)
 
     response = llm_with_tools.invoke(send_message)
-    return {"messages": [response]}
+    return {"messages": [response], "last_reply": response.content}
 
 def tool_node(state:ChatState):
     # 取最后的信息
