@@ -12,7 +12,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from app.mcp_client import call_mcp_tool_sync
 
-from app.memory_store import init_db, add_memory, get_memories
+from app.memory_store import init_db, add_memory, get_memories,invalidate_memory
 
 from app.rag import hybrid_search
 
@@ -56,6 +56,13 @@ def save_user_memory(memory_type: str, content: str) -> str:
     return f"已保存长期记忆：[{memory_type}] {content}"
 
 @tool
+def forget_user_memory(target_description: str) -> str:
+    """当用户明确表示某个旧伤已康复、或以前的禁忌/偏好已经改变时，调用此工具把对应的旧记忆设为失效。
+    参数 target_description 请填写需要取消的【旧记忆本身的内容或关键词】（例如“左膝旧伤，避开腿屈伸”），不要写“已康复”。"""
+    result = invalidate_memory(CURRENT_USER_ID, target_description)
+    return result
+
+@tool
 def search_exercises_by_meaning(
     query: str,
     available_equipment: list[str] | None = None,
@@ -65,7 +72,7 @@ def search_exercises_by_meaning(
     res = hybrid_search(query, available_equipment, top_k)
     return json.dumps(res, ensure_ascii=False)
 
-TOOLS = [find_alternatives, get_exercise_detail, save_user_memory, search_exercises_by_meaning]
+TOOLS = [find_alternatives, get_exercise_detail, save_user_memory, search_exercises_by_meaning,forget_user_memory]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 
 llm = ChatOpenAI(
@@ -202,35 +209,33 @@ def build_system_promt(user_id: str) -> str:
             {memory_text}
             请根据用户需求，主动调用工具查找平替动作、查动作详情；
             如果用户用自然语言描述模糊需求找新动作，请主动调用 search_exercises_by_meaning 检索；
-            如果用户提到伤病、身体不适或讨厌某个动作，请主动调用 save_user_memory 记下来。
+            如果用户提到伤病、身体不适或讨厌某个动作，请主动调用 save_user_memory 记下来;
+            如果用户表示之前的伤病已康复或偏好已改变，请主动调用 forget_user_memory 取消对应旧记忆；
             """
 
 if __name__ == "__main__":
-    # 测试对话隔离，房间1
-    config1 = {"configurable": {"thread_id": "room_1"}}
-    result1 = chat_agent.invoke({
-        "messages": [
-            SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
-            HumanMessage(content=
-        "我今天不想站着练了，帮我找几个坐着练、对腰部友好、适合新手的练腿器械（machine）动作，结合我的长期记忆挑一个最稳的告诉我怎么练。"),
-        ]   
-        },
-        config= config1
-        )
-    print("\n=== 房间1回复 ===")
-    print("第 1 轮结束后，当前保留的消息条数：", len(result1["messages"]))
+    config_mem = {"configurable": {"thread_id": "room_memory_lifecycle"}}
 
-    # # 房间2
-    # config2 = {"configurable": {"thread_id": "room_2"}}
-    # result2 = chat_agent.invoke(
-    #     {
-    #         "messages":[
-    #             SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
-    #             HumanMessage(content="不用再查工具了，直接用一句话告诉我：刚才你建议我换掉哪两个动作，分别换成了什么？")
-    #         ]
-    #     },
-    #     config=config1
-    # )
-    # print("\n=== 房间1回复 ===")
-    # print(result2["messages"][-1].content)
-    # print("第 2 轮结束后，当前保留的消息条数：", len(result2["messages"]))
+    print("=== 第 1 轮：告诉教练左膝受伤 ===")
+    chat_agent.invoke(
+        {
+            "messages": [
+                SystemMessage(content=build_system_promt(CURRENT_USER_ID)),
+                HumanMessage(content="我最近左膝盖有点旧伤，以后腿部训练千万别给我安排腿屈伸器械，记一下。"),
+            ]
+        },
+        config=config_mem,
+    )
+    print("第 1 轮结束后，数据库生效记忆：", get_memories(CURRENT_USER_ID))
+
+    print("\n=== 第 2 轮：告诉教练左膝完全康复 ===")
+    result = chat_agent.invoke(
+        {
+            "messages": [
+                HumanMessage(content="医生刚复查完，说我左膝旧伤已经完全康复了，以后不用再避开腿屈伸了，帮我把之前那条旧伤记忆取消掉吧。"),
+            ]
+        },
+        config=config_mem,
+    )
+    print("教练第 2 轮回复：", result["last_reply"])
+    print("第 2 轮结束后，数据库生效记忆：", get_memories(CURRENT_USER_ID))
