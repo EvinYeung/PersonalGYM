@@ -2,6 +2,8 @@ import os
 
 # 1. 指定国内镜像，防止首次下载模型卡住
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+# 新增这一行：模型已缓存到本地，强制离线加载，彻底告别启动联网重试和 SSL 报错
+os.environ["HF_HUB_OFFLINE"] = "1"
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 import numpy as np
